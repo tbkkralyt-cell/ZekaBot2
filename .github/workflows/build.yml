@@ -60,8 +60,8 @@ jobs:
                   applicationId 'com.zekabot'
                   minSdk 26
                   targetSdk 34
-                  versionCode 4
-                  versionName '1.0'
+                  versionCode 5
+                  versionName '2.0'
                   ndk { abiFilters 'arm64-v8a' }
               }
           }
@@ -74,6 +74,7 @@ jobs:
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
               <queries>
                   <intent>
                       <action android:name="android.intent.action.TTS_SERVICE" />
@@ -103,16 +104,23 @@ jobs:
           import android.app.AlertDialog
           import com.google.ai.edge.litertlm.*
           import java.io.File
+          import java.util.concurrent.Callable
           import java.util.concurrent.Executors
+          import java.util.concurrent.FutureTask
           import org.json.JSONArray
           import org.json.JSONObject
           import java.net.HttpURLConnection
           import java.net.URL
+          import android.content.Context
           import android.content.Intent
           import android.hardware.camera2.CameraCharacteristics
           import android.hardware.camera2.CameraManager
+          import android.media.AudioManager
           import android.net.Uri
+          import android.os.BatteryManager
           import android.os.Bundle
+          import android.provider.AlarmClock
+          import android.provider.Settings
           import android.speech.RecognizerIntent
           import android.speech.tts.TextToSpeech
           import android.widget.*
@@ -120,6 +128,7 @@ jobs:
 
           class MainActivity : Activity() {
               private lateinit var log: TextView
+              private lateinit var scroll: ScrollView
               private var tts: TextToSpeech? = null
               private var ready = false
               private val worker = Executors.newSingleThreadExecutor()
@@ -136,9 +145,9 @@ jobs:
                   super.onCreate(savedInstanceState)
                   log = TextView(this).apply {
                       textSize = 18f
-                      text = "ZekaBot: Merhaba! Örnek: feneri aç\n"
+                      text = "ZekaBot: Merhaba! Ne istersen söyle, yapayım. Örnek: karanlık, feneri aç\n"
                   }
-                  val input = EditText(this).apply { hint = "Komut yazın" }
+                  val input = EditText(this).apply { hint = "Ne istersin?" }
                   val button = Button(this).apply { text = "Gönder" }
                   button.setOnClickListener {
                       val cmd = input.text.toString().trim()
@@ -161,7 +170,7 @@ jobs:
                       startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT)
                           .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 2)
                   }
-                  val scroll = ScrollView(this).apply { addView(log) }
+                  scroll = ScrollView(this).apply { addView(log) }
                   setContentView(LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
                       fitsSystemWindows = true
@@ -180,18 +189,33 @@ jobs:
                   val remember = "bunu hatırla"
                   if (norm(cmd).startsWith(norm(remember))) {
                       val note = cmd.drop(remember.length).trim(' ', ':', ',')
-                      val old = prefs.getString("memory", "")
-                      prefs.edit().putString("memory", "$old\n$note").apply()
-                      worker.execute { resetChat() }
+                      saveMemory(note)
                       say("Aklımda.")
                       return
                   }
-                  val answer = run(cmd)
-                  if (answer != null) say(answer) else chat(cmd)
+                  if (prefs.getString("key", "").orEmpty().isNotEmpty()) agent(cmd)
+                  else localMode(cmd)
+              }
+
+              private fun saveMemory(note: String) {
+                  val old = prefs.getString("memory", "")
+                  prefs.edit().putString("memory", "$old\n$note").apply()
+                  worker.execute { resetChat() }
+              }
+
+              // İnternet/anahtar yoksa: önce basit komutlar, sonra yerel model
+              private fun localMode(cmd: String) {
+                  val answer = quick(cmd)
+                  when {
+                      answer != null -> say(answer)
+                      model.exists() -> local(cmd)
+                      else -> say("Her isteğini anlamam için Ayarlar'dan Gemini API anahtarını gir.")
+                  }
               }
 
               private fun say(answer: String) {
                   log.append("ZekaBot: $answer\n")
+                  scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
                   if (ready) tts?.speak(answer, TextToSpeech.QUEUE_FLUSH, null, "zeka")
               }
 
@@ -254,56 +278,246 @@ jobs:
                   }
               }
 
-              private fun chat(cmd: String) {
-                  if (model.exists()) {
-                      local(cmd)
-                      return
+              // ---------- Gemini ajanı: her isteği anlar, gerekirse araçları çalıştırır ----------
+
+              private fun fn(name: String, desc: String,
+                             vararg p: Triple<String, String, String>): JSONObject {
+                  val o = JSONObject().put("name", name).put("description", desc)
+                  if (p.isNotEmpty()) {
+                      val props = JSONObject()
+                      val req = JSONArray()
+                      p.forEach { (n, t, d) ->
+                          props.put(n, JSONObject().put("type", t).put("description", d))
+                          req.put(n)
+                      }
+                      o.put("parameters", JSONObject().put("type", "object")
+                          .put("properties", props).put("required", req))
                   }
-                  val key = prefs.getString("key", "").orEmpty()
-                  if (key.isEmpty()) {
-                      say("Sohbet için Ayarlar'dan API anahtarını girin.")
-                      return
-                  }
-                  val system = rulesText()
-                  val question = message("user", cmd)
+                  return o
+              }
+
+              private val tools by lazy {
+                  val s = "string"
+                  JSONArray().put(JSONObject().put("functionDeclarations", JSONArray().apply {
+                      put(fn("torch", "Telefonun fenerini (flaş) açar veya kapatır.",
+                          Triple("on", "boolean", "true=aç, false=kapat")))
+                      put(fn("open_app", "Telefonda yüklü bir uygulamayı adıyla açar.",
+                          Triple("name", s, "Uygulama adı, örn. WhatsApp, Kamera, Ayarlar")))
+                      put(fn("open_url", "Bir web adresini tarayıcıda veya ilgili uygulamada açar.",
+                          Triple("url", s, "https:// ile başlayan adres")))
+                      put(fn("web_search", "Google'da arama yapar ve sonucu ekranda açar.",
+                          Triple("query", s, "Aranacak metin")))
+                      put(fn("youtube_search", "YouTube'da arama yapar.",
+                          Triple("query", s, "Aranacak video/şarkı")))
+                      put(fn("spotify_search", "Spotify'da arama yapar.",
+                          Triple("query", s, "Aranacak şarkı/sanatçı")))
+                      put(fn("navigate", "Haritalarda bir yeri gösterir / yol tarifi başlatır.",
+                          Triple("place", s, "Yer adı veya adres")))
+                      put(fn("call", "Telefon arama ekranını numarayla açar.",
+                          Triple("number", s, "Telefon numarası")))
+                      put(fn("sms", "SMS yazma ekranını alıcı ve metinle hazırlar.",
+                          Triple("number", s, "Alıcı numara"),
+                          Triple("text", s, "Mesaj metni")))
+                      put(fn("whatsapp", "WhatsApp'ta mesajı hazırlar. Numara ülke koduyla, örn. 905551112233.",
+                          Triple("number", s, "Ülke kodlu numara"),
+                          Triple("text", s, "Mesaj metni")))
+                      put(fn("alarm", "Belirli bir saate alarm kurar.",
+                          Triple("hour", "integer", "Saat 0-23"),
+                          Triple("minute", "integer", "Dakika 0-59"),
+                          Triple("label", s, "Alarm adı")))
+                      put(fn("timer", "Geri sayım zamanlayıcısı kurar.",
+                          Triple("seconds", "integer", "Süre, saniye cinsinden"),
+                          Triple("label", s, "Zamanlayıcı adı")))
+                      put(fn("settings", "Bir ayar ekranını açar.",
+                          Triple("page", s, "wifi, bluetooth, display, sound, battery, location, airplane veya general")))
+                      put(fn("volume", "Medya ses seviyesini ayarlar.",
+                          Triple("percent", "integer", "0-100")))
+                      put(fn("time", "Şu anki tarih ve saati verir."))
+                      put(fn("battery", "Pil yüzdesini verir."))
+                      put(fn("remember", "Kullanıcının hatırlanmasını istediği bilgiyi kalıcı hafızaya yazar.",
+                          Triple("note", s, "Hatırlanacak bilgi")))
+                  }))
+              }
+
+              private fun gemini(key: String, name: String, contents: List<JSONObject>): JSONObject {
+                  val date = java.text.SimpleDateFormat("d MMMM yyyy EEEE HH:mm", Locale("tr"))
+                      .format(java.util.Date())
+                  val system = rulesText() +
+                      "\nSen kullanıcının Android telefonunu kontrol eden bir asistansın. " +
+                      "Kullanıcı ne isterse yap. Telefonla ilgili her istekte uygun aracı çağır, " +
+                      "gerekirse birden fazla araç kullan. Soru veya sohbetse tam ve doğru cevap ver. " +
+                      "Markdown kullanma. Şu an: $date."
                   val body = JSONObject()
                       .put("system_instruction", JSONObject().put("parts",
                           JSONArray().put(JSONObject().put("text", system))))
-                      .put("contents", JSONArray(history + question))
+                      .put("contents", JSONArray(contents))
+                      .put("tools", tools)
+                  val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$name:generateContent")
+                  val c = url.openConnection() as HttpURLConnection
+                  c.requestMethod = "POST"
+                  c.connectTimeout = 15000
+                  c.readTimeout = 60000
+                  c.doOutput = true
+                  c.setRequestProperty("Content-Type", "application/json")
+                  c.setRequestProperty("x-goog-api-key", key)
+                  c.outputStream.use { it.write(body.toString().toByteArray()) }
+                  if (c.responseCode != 200) {
+                      val err = c.errorStream?.bufferedReader()?.readText().orEmpty().take(200)
+                      throw IllegalStateException("Gemini hatası ${c.responseCode}: $err")
+                  }
+                  return JSONObject(c.inputStream.bufferedReader().readText())
+              }
+
+              private fun <T> onUi(block: () -> T): T {
+                  val task = FutureTask(Callable { block() })
+                  runOnUiThread(task)
+                  return task.get()
+              }
+
+              private fun agent(cmd: String) {
+                  log.append("ZekaBot düşünüyor...\n")
+                  val key = prefs.getString("key", "").orEmpty()
+                  val name = prefs.getString("model", "").orEmpty().ifBlank { "gemini-3.8-flash" }
+                  val question = message("user", cmd)
+                  val past = history.toList()
                   Thread {
                       var reply: String? = null
-                      val error = try {
-                          val url = URL("https://generativelanguage.googleapis.com/" +
-                              "v1beta/models/gemini-3.8-flash:generateContent")
-                          val c = url.openConnection() as HttpURLConnection
-                          c.requestMethod = "POST"
-                          c.connectTimeout = 15000
-                          c.readTimeout = 60000
-                          c.doOutput = true
-                          c.setRequestProperty("Content-Type", "application/json")
-                          c.setRequestProperty("x-goog-api-key", key)
-                          c.outputStream.use { it.write(body.toString().toByteArray()) }
-                          if (c.responseCode == 200) {
-                              val json = JSONObject(c.inputStream.bufferedReader().readText())
-                              val parts = json.getJSONArray("candidates").getJSONObject(0)
-                                  .getJSONObject("content").getJSONArray("parts")
-                              reply = (0 until parts.length())
-                                  .joinToString("") { parts.getJSONObject(it).optString("text") }
-                              ""
-                          } else "Gemini hatası: ${c.responseCode}"
+                      var error = ""
+                      var noNet = false
+                      try {
+                          val contents = ArrayList<JSONObject>(past)
+                          contents.add(question)
+                          var round = 0
+                          while (reply == null && round < 8) {
+                              round++
+                              val json = gemini(key, name, contents)
+                              val content = json.getJSONArray("candidates")
+                                  .getJSONObject(0).optJSONObject("content")
+                              val parts = content?.optJSONArray("parts") ?: JSONArray()
+                              val calls = (0 until parts.length()).mapNotNull {
+                                  parts.getJSONObject(it).optJSONObject("functionCall")
+                              }
+                              if (calls.isEmpty()) {
+                                  reply = (0 until parts.length())
+                                      .joinToString("") { parts.getJSONObject(it).optString("text") }
+                                      .ifBlank { "Tamam." }
+                              } else {
+                                  contents.add(content!!)
+                                  val results = JSONArray()
+                                  for (call in calls) {
+                                      val fname = call.getString("name")
+                                      val args = call.optJSONObject("args") ?: JSONObject()
+                                      val out = onUi { tool(fname, args) }
+                                      results.put(JSONObject().put("functionResponse",
+                                          JSONObject().put("name", fname).put("response",
+                                              JSONObject().put("result", out))))
+                                  }
+                                  contents.add(JSONObject().put("role", "user").put("parts", results))
+                              }
+                          }
+                          if (reply == null) reply = "Tamamladım."
+                      } catch (e: java.io.IOException) {
+                          noNet = true
                       } catch (e: Exception) {
-                          "Bağlanamadım. İnternetinizi kontrol edin."
+                          error = e.message ?: "Bilinmeyen hata"
                       }
                       runOnUiThread {
                           val text = reply
-                          if (text != null) {
-                              history.add(question)
-                              history.add(message("model", text))
-                              while (history.size > 20) history.removeAt(0)
-                              say(text)
-                          } else say(error)
+                          when {
+                              text != null -> {
+                                  history.add(question)
+                                  history.add(message("model", text))
+                                  while (history.size > 20) history.removeAt(0)
+                                  say(text)
+                              }
+                              noNet -> {
+                                  log.append("İnternet yok, yerel moda geçtim.\n")
+                                  localMode(cmd)
+                              }
+                              else -> say(error)
+                          }
                       }
                   }.start()
+              }
+
+              // ---------- Araçlar (UI iş parçacığında çalışır) ----------
+
+              private fun tool(name: String, a: JSONObject): String = try {
+                  when (name) {
+                      "torch" -> torch(a.getBoolean("on"))
+                      "open_app" -> app(a.getString("name"))
+                      "open_url" -> view(a.getString("url"))
+                      "web_search" -> view("https://www.google.com/search?q=" +
+                          Uri.encode(a.getString("query")))
+                      "youtube_search" -> view("https://www.youtube.com/results?search_query=" +
+                          Uri.encode(a.getString("query")))
+                      "spotify_search" -> view("spotify:search:" + Uri.encode(a.getString("query")))
+                      "navigate" -> view("geo:0,0?q=" + Uri.encode(a.getString("place")))
+                      "call" -> launch(Intent(Intent.ACTION_DIAL,
+                          Uri.parse("tel:" + Uri.encode(a.getString("number")))))
+                      "sms" -> launch(Intent(Intent.ACTION_SENDTO,
+                          Uri.parse("smsto:" + Uri.encode(a.getString("number"))))
+                          .putExtra("sms_body", a.getString("text")))
+                      "whatsapp" -> view("https://wa.me/" +
+                          a.getString("number").filter { it.isDigit() } +
+                          "?text=" + Uri.encode(a.getString("text")))
+                      "alarm" -> {
+                          val h = a.getInt("hour")
+                          val m = a.getInt("minute")
+                          startActivity(Intent(AlarmClock.ACTION_SET_ALARM)
+                              .putExtra(AlarmClock.EXTRA_HOUR, h)
+                              .putExtra(AlarmClock.EXTRA_MINUTES, m)
+                              .putExtra(AlarmClock.EXTRA_MESSAGE, a.optString("label", "ZekaBot"))
+                              .putExtra(AlarmClock.EXTRA_SKIP_UI, true))
+                          "Alarm kuruldu: %02d:%02d".format(h, m)
+                      }
+                      "timer" -> {
+                          val s = a.getInt("seconds")
+                          startActivity(Intent(AlarmClock.ACTION_SET_TIMER)
+                              .putExtra(AlarmClock.EXTRA_LENGTH, s)
+                              .putExtra(AlarmClock.EXTRA_MESSAGE, a.optString("label", "ZekaBot"))
+                              .putExtra(AlarmClock.EXTRA_SKIP_UI, true))
+                          "Zamanlayıcı kuruldu: $s saniye"
+                      }
+                      "settings" -> launch(Intent(when (a.getString("page").lowercase()) {
+                          "wifi" -> Settings.ACTION_WIFI_SETTINGS
+                          "bluetooth" -> Settings.ACTION_BLUETOOTH_SETTINGS
+                          "display" -> Settings.ACTION_DISPLAY_SETTINGS
+                          "sound" -> Settings.ACTION_SOUND_SETTINGS
+                          "battery" -> Intent.ACTION_POWER_USAGE_SUMMARY
+                          "location" -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
+                          "airplane" -> Settings.ACTION_AIRPLANE_MODE_SETTINGS
+                          else -> Settings.ACTION_SETTINGS
+                      }))
+                      "volume" -> {
+                          val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                          val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                          val p = a.getInt("percent").coerceIn(0, 100)
+                          am.setStreamVolume(AudioManager.STREAM_MUSIC, max * p / 100,
+                              AudioManager.FLAG_SHOW_UI)
+                          "Ses %$p yapıldı."
+                      }
+                      "time" -> java.text.SimpleDateFormat("d MMMM yyyy EEEE HH:mm", Locale("tr"))
+                          .format(java.util.Date())
+                      "battery" -> {
+                          val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+                          "Pil %" + bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                      }
+                      "remember" -> {
+                          saveMemory(a.getString("note"))
+                          "Hafızaya yazıldı."
+                      }
+                      else -> "Bilinmeyen araç: $name"
+                  }
+              } catch (e: Exception) {
+                  "Hata: ${e.message}"
+              }
+
+              private fun launch(intent: Intent): String = try {
+                  startActivity(intent)
+                  "Açıldı."
+              } catch (e: Exception) {
+                  "Açılamadı. Bu işi yapacak uygulama yok."
               }
 
               private fun showSettings() {
@@ -313,11 +527,13 @@ jobs:
                   }
                   val key = field("key", "Gemini API anahtarı")
                   key.inputType = 129
+                  val modelName = field("model", "Gemini model adı (boşsa varsayılan)")
                   val rules = field("rules", "Nasıl konuşsun? Neleri bilsin?")
                   val memory = field("memory", "Hafıza")
                   val box = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
                       addView(key)
+                      addView(modelName)
                       addView(rules)
                       addView(memory)
                   }
@@ -327,6 +543,7 @@ jobs:
                       .setPositiveButton("Kaydet") { _, _ ->
                           prefs.edit()
                               .putString("key", key.text.toString().trim())
+                              .putString("model", modelName.text.toString().trim())
                               .putString("rules", rules.text.toString())
                               .putString("memory", memory.text.toString())
                               .apply()
@@ -368,7 +585,8 @@ jobs:
                   super.onDestroy()
               }
 
-              private fun run(cmd: String): String? {
+              // İnternetsiz basit komutlar (yedek mod)
+              private fun quick(cmd: String): String? {
                   val words = cmd.split(Regex("\\s+"))
                   val n = words.map { norm(it) }
                   if (n.any { it.startsWith("fener") }) {
