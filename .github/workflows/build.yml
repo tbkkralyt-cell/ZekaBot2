@@ -6,17 +6,36 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
+      - uses: actions/checkout@v4
+      - name: Sabit imza
+        run: |
+          if [ ! -f zeka.keystore ]; then
+            keytool -genkeypair -keystore zeka.keystore -storepass android \
+              -keypass android -alias androiddebugkey -keyalg RSA \
+              -validity 10000 -dname "CN=ZekaBot"
+            git config user.name zekabot
+            git config user.email zekabot@users.noreply.github.com
+            git add zeka.keystore
+            git commit -m "imza"
+            git push
+          fi
+          mkdir -p ~/.android
+          cp zeka.keystore ~/.android/debug.keystore
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.7'
+          gradle-version: '8.14.3'
       - name: Projeyi olustur
         run: |
           mkdir -p app/src/main/java/com/zekabot
+
+          echo 'android.useAndroidX=true' > gradle.properties
 
           cat > settings.gradle <<'EOF'
           pluginManagement {
@@ -31,24 +50,24 @@ jobs:
 
           cat > app/build.gradle <<'EOF'
           plugins {
-              id 'com.android.application' version '8.5.2'
-              id 'org.jetbrains.kotlin.android' version '1.9.24'
+              id 'com.android.application' version '8.13.2'
+              id 'org.jetbrains.kotlin.android' version '2.3.21'
           }
           android {
               namespace 'com.zekabot'
-              compileSdk 34
+              compileSdk 36
               defaultConfig {
                   applicationId 'com.zekabot'
                   minSdk 26
                   targetSdk 34
-                  versionCode 3
+                  versionCode 4
                   versionName '1.0'
+                  ndk { abiFilters 'arm64-v8a' }
               }
-              compileOptions {
-                  sourceCompatibility JavaVersion.VERSION_17
-                  targetCompatibility JavaVersion.VERSION_17
-              }
-              kotlinOptions { jvmTarget = '17' }
+          }
+          kotlin { jvmToolchain(17) }
+          dependencies {
+              implementation 'com.google.ai.edge.litertlm:litertlm-android:0.18.1'
           }
           EOF
 
@@ -64,7 +83,7 @@ jobs:
                       <category android:name="android.intent.category.LAUNCHER" />
                   </intent>
               </queries>
-              <application android:label="ZekaBot"
+              <application android:label="ZekaBot" android:largeHeap="true"
                   android:theme="@android:style/Theme.DeviceDefault">
                   <activity android:name=".MainActivity" android:exported="true"
                       android:windowSoftInputMode="adjustResize">
@@ -82,6 +101,9 @@ jobs:
 
           import android.app.Activity
           import android.app.AlertDialog
+          import com.google.ai.edge.litertlm.*
+          import java.io.File
+          import java.util.concurrent.Executors
           import org.json.JSONArray
           import org.json.JSONObject
           import java.net.HttpURLConnection
@@ -100,6 +122,10 @@ jobs:
               private lateinit var log: TextView
               private var tts: TextToSpeech? = null
               private var ready = false
+              private val worker = Executors.newSingleThreadExecutor()
+              private var engine: Engine? = null
+              private var conversation: Conversation? = null
+              private val model by lazy { File(filesDir, "model.litertlm") }
               private val history = mutableListOf<JSONObject>()
               private val prefs by lazy { getSharedPreferences("zeka", MODE_PRIVATE) }
 
@@ -130,6 +156,11 @@ jobs:
                   mic.setOnClickListener { listen() }
                   val settings = Button(this).apply { text = "⚙ Ayarlar" }
                   settings.setOnClickListener { showSettings() }
+                  val load = Button(this).apply { text = "📁 Model yükle" }
+                  load.setOnClickListener {
+                      startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT)
+                          .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 2)
+                  }
                   val scroll = ScrollView(this).apply { addView(log) }
                   setContentView(LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
@@ -140,6 +171,7 @@ jobs:
                       addView(button)
                       addView(mic)
                       addView(settings)
+                      addView(load)
                   })
               }
 
@@ -150,6 +182,7 @@ jobs:
                       val note = cmd.drop(remember.length).trim(' ', ':', ',')
                       val old = prefs.getString("memory", "")
                       prefs.edit().putString("memory", "$old\n$note").apply()
+                      worker.execute { resetChat() }
                       say("Aklımda.")
                       return
                   }
@@ -166,16 +199,72 @@ jobs:
                   .put("role", role)
                   .put("parts", JSONArray().put(JSONObject().put("text", text)))
 
+              private fun resetChat() {
+                  conversation?.close()
+                  conversation = null
+              }
+
+              private fun rulesText() =
+                  "Adın ZekaBot. Türkçe, kısa ve düz metinle cevap ver. " +
+                      prefs.getString("rules", "").orEmpty() +
+                      "\nHatırlaman gerekenler:" + prefs.getString("memory", "").orEmpty()
+
+              private fun local(cmd: String) {
+                  log.append("ZekaBot düşünüyor...\n")
+                  worker.execute {
+                      val answer = try {
+                          val e = engine ?: Engine(EngineConfig(
+                              modelPath = model.path,
+                              backend = Backend.CPU(),
+                              cacheDir = cacheDir.path
+                          )).also { it.initialize(); engine = it }
+                          val c = conversation ?: e.createConversation(ConversationConfig(
+                              systemInstruction = Contents.of(rulesText())
+                          )).also { conversation = it }
+                          c.sendMessage(cmd).toString()
+                      } catch (x: Exception) {
+                          resetChat()
+                          "Model çalışmadı: ${x.message}"
+                      }
+                      runOnUiThread { say(answer) }
+                  }
+              }
+
+              private fun importModel(uri: Uri) {
+                  log.append("\nModel kopyalanıyor. Uygulamadan çıkmayın...\n")
+                  window.addFlags(128)
+                  worker.execute {
+                      val message = try {
+                          val temp = File(filesDir, "model.tmp")
+                          contentResolver.openInputStream(uri)!!.use { input ->
+                              temp.outputStream().use { input.copyTo(it, 1 shl 20) }
+                          }
+                          resetChat()
+                          engine?.close()
+                          engine = null
+                          check(temp.renameTo(model))
+                          "Model hazır. İnternetsiz sohbet edebiliriz."
+                      } catch (x: Exception) {
+                          "Model kopyalanamadı. Boş alanı kontrol edin."
+                      }
+                      runOnUiThread {
+                          window.clearFlags(128)
+                          say(message)
+                      }
+                  }
+              }
+
               private fun chat(cmd: String) {
+                  if (model.exists()) {
+                      local(cmd)
+                      return
+                  }
                   val key = prefs.getString("key", "").orEmpty()
                   if (key.isEmpty()) {
                       say("Sohbet için Ayarlar'dan API anahtarını girin.")
                       return
                   }
-                  val rules = prefs.getString("rules", "").orEmpty()
-                  val memory = prefs.getString("memory", "").orEmpty()
-                  val system = "Adın ZekaBot. Türkçe, kısa ve düz metinle cevap ver. " +
-                      "$rules\nHatırlaman gerekenler:$memory"
+                  val system = rulesText()
                   val question = message("user", cmd)
                   val body = JSONObject()
                       .put("system_instruction", JSONObject().put("parts",
@@ -241,6 +330,7 @@ jobs:
                               .putString("rules", rules.text.toString())
                               .putString("memory", memory.text.toString())
                               .apply()
+                          worker.execute { resetChat() }
                       }
                       .setNegativeButton("Vazgeç", null)
                       .show()
@@ -262,7 +352,12 @@ jobs:
               @Deprecated("Deprecated in Java")
               override fun onActivityResult(request: Int, result: Int, data: Intent?) {
                   super.onActivityResult(request, result, data)
-                  if (request != 1 || result != RESULT_OK) return
+                  if (result != RESULT_OK) return
+                  if (request == 2) {
+                      data?.data?.let { importModel(it) }
+                      return
+                  }
+                  if (request != 1) return
                   val said = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
                       ?.firstOrNull()?.trim()
                   if (!said.isNullOrEmpty()) handle(said)
