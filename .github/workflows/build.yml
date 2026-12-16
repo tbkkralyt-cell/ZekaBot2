@@ -1,0 +1,184 @@
+name: ZekaBot APK
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Projeyi olustur
+        run: |
+          mkdir -p app/src/main/java/com/zekabot
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "ZekaBot"
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2'
+              id 'org.jetbrains.kotlin.android' version '1.9.24'
+          }
+          android {
+              namespace 'com.zekabot'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.zekabot'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = '17' }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+              <application android:label="ZekaBot"
+                  android:theme="@android:style/Theme.DeviceDefault">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/zekabot/MainActivity.kt <<'EOF'
+          package com.zekabot
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.hardware.camera2.CameraCharacteristics
+          import android.hardware.camera2.CameraManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.widget.*
+          import java.util.Locale
+
+          class MainActivity : Activity() {
+              private fun norm(s: String) =
+                  s.lowercase(Locale("tr")).replace('ı', 'i')
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val log = TextView(this).apply {
+                      textSize = 18f
+                      text = "ZekaBot: Merhaba! Örnek: feneri aç\n"
+                  }
+                  val input = EditText(this).apply { hint = "Komut yazın" }
+                  val button = Button(this).apply { text = "Gönder" }
+                  button.setOnClickListener {
+                      val cmd = input.text.toString().trim()
+                      if (cmd.isNotEmpty()) {
+                          log.append("\nSen: $cmd\nZekaBot: ${run(cmd)}\n")
+                          input.text.clear()
+                      }
+                  }
+                  val scroll = ScrollView(this).apply { addView(log) }
+                  setContentView(LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      fitsSystemWindows = true
+                      setPadding(32, 32, 32, 32)
+                      addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+                      addView(input)
+                      addView(button)
+                  })
+              }
+
+              private fun run(cmd: String): String {
+                  val words = cmd.split(Regex("\\s+"))
+                  val n = words.map { norm(it) }
+                  if (n.any { it.startsWith("fener") }) {
+                      return when {
+                          n.any { it == "kapat" || it == "söndür" } -> torch(false)
+                          n.any { it == "aç" || it == "yak" } -> torch(true)
+                          else -> "Feneri açayım mı, kapatayım mı?"
+                      }
+                  }
+                  val open = n.last() == "aç"
+                  val rest = if (open) words.dropLast(1) else words
+                  val query = Uri.encode(rest.drop(1).joinToString(" "))
+                  if (n[0].startsWith("youtube")) {
+                      return view("https://www.youtube.com/results?search_query=$query")
+                  }
+                  if (n[0].startsWith("spotify")) {
+                      return view("spotify:search:$query")
+                  }
+                  if (open && rest.isNotEmpty()) {
+                      return app(rest.joinToString(" "))
+                  }
+                  return "Bunu henüz bilmiyorum."
+              }
+
+              private fun torch(on: Boolean): String = try {
+                  val cm = getSystemService(CameraManager::class.java)
+                  val id = cm.cameraIdList.first {
+                      cm.getCameraCharacteristics(it)
+                          .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                  }
+                  cm.setTorchMode(id, on)
+                  if (on) "Fener açıldı." else "Fener kapandı."
+              } catch (e: Exception) {
+                  "Fenere ulaşamadım."
+              }
+
+              private fun view(url: String): String = try {
+                  startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                  "Açıyorum."
+              } catch (e: Exception) {
+                  "Açamadım. Uygulama yüklü mü?"
+              }
+
+              private fun app(name: String): String {
+                  val wanted = norm(name.substringBefore('\'').substringBefore('’'))
+                  if (wanted.isBlank()) return "Hangi uygulama?"
+                  val main = Intent(Intent.ACTION_MAIN)
+                      .addCategory(Intent.CATEGORY_LAUNCHER)
+                  val apps = packageManager.queryIntentActivities(main, 0)
+                  fun label(i: Int) = norm(apps[i].loadLabel(packageManager).toString())
+                  val index = apps.indices.firstOrNull { label(it) == wanted }
+                      ?: apps.indices.firstOrNull { label(it).contains(wanted) }
+                      ?: return "Bu uygulamayı bulamadım."
+                  val pkg = apps[index].activityInfo.packageName
+                  val launch = packageManager.getLaunchIntentForPackage(pkg)
+                      ?: return "Bu uygulamayı açamadım."
+                  startActivity(launch)
+                  return "Açıyorum."
+              }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZekaBot
+          path: app/build/outputs/apk/debug/app-debug.apk
