@@ -41,7 +41,7 @@ jobs:
                   applicationId 'com.zekabot'
                   minSdk 26
                   targetSdk 34
-                  versionCode 2
+                  versionCode 3
                   versionName '1.0'
               }
               compileOptions {
@@ -54,6 +54,7 @@ jobs:
 
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
               <queries>
                   <intent>
                       <action android:name="android.intent.action.TTS_SERVICE" />
@@ -80,6 +81,11 @@ jobs:
           package com.zekabot
 
           import android.app.Activity
+          import android.app.AlertDialog
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
           import android.content.Intent
           import android.hardware.camera2.CameraCharacteristics
           import android.hardware.camera2.CameraManager
@@ -94,6 +100,8 @@ jobs:
               private lateinit var log: TextView
               private var tts: TextToSpeech? = null
               private var ready = false
+              private val history = mutableListOf<JSONObject>()
+              private val prefs by lazy { getSharedPreferences("zeka", MODE_PRIVATE) }
 
               private fun norm(s: String) =
                   s.lowercase(Locale("tr")).replace('ı', 'i')
@@ -120,6 +128,8 @@ jobs:
                   }
                   val mic = Button(this).apply { text = "🎤 Konuş" }
                   mic.setOnClickListener { listen() }
+                  val settings = Button(this).apply { text = "⚙ Ayarlar" }
+                  settings.setOnClickListener { showSettings() }
                   val scroll = ScrollView(this).apply { addView(log) }
                   setContentView(LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
@@ -129,13 +139,111 @@ jobs:
                       addView(input)
                       addView(button)
                       addView(mic)
+                      addView(settings)
                   })
               }
 
               private fun handle(cmd: String) {
+                  log.append("\nSen: $cmd\n")
+                  val remember = "bunu hatırla"
+                  if (norm(cmd).startsWith(norm(remember))) {
+                      val note = cmd.drop(remember.length).trim(' ', ':', ',')
+                      val old = prefs.getString("memory", "")
+                      prefs.edit().putString("memory", "$old\n$note").apply()
+                      say("Aklımda.")
+                      return
+                  }
                   val answer = run(cmd)
-                  log.append("\nSen: $cmd\nZekaBot: $answer\n")
+                  if (answer != null) say(answer) else chat(cmd)
+              }
+
+              private fun say(answer: String) {
+                  log.append("ZekaBot: $answer\n")
                   if (ready) tts?.speak(answer, TextToSpeech.QUEUE_FLUSH, null, "zeka")
+              }
+
+              private fun message(role: String, text: String) = JSONObject()
+                  .put("role", role)
+                  .put("parts", JSONArray().put(JSONObject().put("text", text)))
+
+              private fun chat(cmd: String) {
+                  val key = prefs.getString("key", "").orEmpty()
+                  if (key.isEmpty()) {
+                      say("Sohbet için Ayarlar'dan API anahtarını girin.")
+                      return
+                  }
+                  val rules = prefs.getString("rules", "").orEmpty()
+                  val memory = prefs.getString("memory", "").orEmpty()
+                  val system = "Adın ZekaBot. Türkçe, kısa ve düz metinle cevap ver. " +
+                      "$rules\nHatırlaman gerekenler:$memory"
+                  val question = message("user", cmd)
+                  val body = JSONObject()
+                      .put("system_instruction", JSONObject().put("parts",
+                          JSONArray().put(JSONObject().put("text", system))))
+                      .put("contents", JSONArray(history + question))
+                  Thread {
+                      var reply: String? = null
+                      val error = try {
+                          val url = URL("https://generativelanguage.googleapis.com/" +
+                              "v1beta/models/gemini-3.8-flash:generateContent")
+                          val c = url.openConnection() as HttpURLConnection
+                          c.requestMethod = "POST"
+                          c.connectTimeout = 15000
+                          c.readTimeout = 60000
+                          c.doOutput = true
+                          c.setRequestProperty("Content-Type", "application/json")
+                          c.setRequestProperty("x-goog-api-key", key)
+                          c.outputStream.use { it.write(body.toString().toByteArray()) }
+                          if (c.responseCode == 200) {
+                              val json = JSONObject(c.inputStream.bufferedReader().readText())
+                              val parts = json.getJSONArray("candidates").getJSONObject(0)
+                                  .getJSONObject("content").getJSONArray("parts")
+                              reply = (0 until parts.length())
+                                  .joinToString("") { parts.getJSONObject(it).optString("text") }
+                              ""
+                          } else "Gemini hatası: ${c.responseCode}"
+                      } catch (e: Exception) {
+                          "Bağlanamadım. İnternetinizi kontrol edin."
+                      }
+                      runOnUiThread {
+                          val text = reply
+                          if (text != null) {
+                              history.add(question)
+                              history.add(message("model", text))
+                              while (history.size > 20) history.removeAt(0)
+                              say(text)
+                          } else say(error)
+                      }
+                  }.start()
+              }
+
+              private fun showSettings() {
+                  fun field(name: String, label: String) = EditText(this).apply {
+                      hint = label
+                      setText(prefs.getString(name, ""))
+                  }
+                  val key = field("key", "Gemini API anahtarı")
+                  key.inputType = 129
+                  val rules = field("rules", "Nasıl konuşsun? Neleri bilsin?")
+                  val memory = field("memory", "Hafıza")
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      addView(key)
+                      addView(rules)
+                      addView(memory)
+                  }
+                  AlertDialog.Builder(this)
+                      .setTitle("Ayarlar")
+                      .setView(ScrollView(this).apply { addView(box) })
+                      .setPositiveButton("Kaydet") { _, _ ->
+                          prefs.edit()
+                              .putString("key", key.text.toString().trim())
+                              .putString("rules", rules.text.toString())
+                              .putString("memory", memory.text.toString())
+                              .apply()
+                      }
+                      .setNegativeButton("Vazgeç", null)
+                      .show()
               }
 
               private fun listen() {
@@ -165,29 +273,29 @@ jobs:
                   super.onDestroy()
               }
 
-              private fun run(cmd: String): String {
+              private fun run(cmd: String): String? {
                   val words = cmd.split(Regex("\\s+"))
                   val n = words.map { norm(it) }
                   if (n.any { it.startsWith("fener") }) {
                       return when {
                           n.any { it == "kapat" || it == "söndür" } -> torch(false)
                           n.any { it == "aç" || it == "yak" } -> torch(true)
-                          else -> "Feneri açayım mı, kapatayım mı?"
+                          else -> null
                       }
                   }
                   val open = n.last() == "aç"
                   val rest = if (open) words.dropLast(1) else words
                   val query = Uri.encode(rest.drop(1).joinToString(" "))
-                  if (n[0].startsWith("youtube")) {
+                  if (open && n[0].startsWith("youtube")) {
                       return view("https://www.youtube.com/results?search_query=$query")
                   }
-                  if (n[0].startsWith("spotify")) {
+                  if (open && n[0].startsWith("spotify")) {
                       return view("spotify:search:$query")
                   }
                   if (open && rest.isNotEmpty()) {
                       return app(rest.joinToString(" "))
                   }
-                  return "Bunu henüz bilmiyorum."
+                  return null
               }
 
               private fun torch(on: Boolean): String = try {
