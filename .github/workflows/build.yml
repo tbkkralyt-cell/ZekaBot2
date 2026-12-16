@@ -41,7 +41,7 @@ jobs:
                   applicationId 'com.zekabot'
                   minSdk 26
                   targetSdk 34
-                  versionCode 1
+                  versionCode 2
                   versionName '1.0'
               }
               compileOptions {
@@ -55,6 +55,9 @@ jobs:
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <queries>
+                  <intent>
+                      <action android:name="android.intent.action.TTS_SERVICE" />
+                  </intent>
                   <intent>
                       <action android:name="android.intent.action.MAIN" />
                       <category android:name="android.intent.category.LAUNCHER" />
@@ -82,16 +85,22 @@ jobs:
           import android.hardware.camera2.CameraManager
           import android.net.Uri
           import android.os.Bundle
+          import android.speech.RecognizerIntent
+          import android.speech.tts.TextToSpeech
           import android.widget.*
           import java.util.Locale
 
           class MainActivity : Activity() {
+              private lateinit var log: TextView
+              private var tts: TextToSpeech? = null
+              private var ready = false
+
               private fun norm(s: String) =
                   s.lowercase(Locale("tr")).replace('ı', 'i')
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
-                  val log = TextView(this).apply {
+                  log = TextView(this).apply {
                       textSize = 18f
                       text = "ZekaBot: Merhaba! Örnek: feneri aç\n"
                   }
@@ -100,10 +109,17 @@ jobs:
                   button.setOnClickListener {
                       val cmd = input.text.toString().trim()
                       if (cmd.isNotEmpty()) {
-                          log.append("\nSen: $cmd\nZekaBot: ${run(cmd)}\n")
+                          handle(cmd)
                           input.text.clear()
                       }
                   }
+                  tts = TextToSpeech(this) { status ->
+                      if (status == TextToSpeech.SUCCESS) {
+                          ready = (tts?.setLanguage(Locale("tr", "TR")) ?: -1) >= 0
+                      }
+                  }
+                  val mic = Button(this).apply { text = "🎤 Konuş" }
+                  mic.setOnClickListener { listen() }
                   val scroll = ScrollView(this).apply { addView(log) }
                   setContentView(LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
@@ -112,7 +128,41 @@ jobs:
                       addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
                       addView(input)
                       addView(button)
+                      addView(mic)
                   })
+              }
+
+              private fun handle(cmd: String) {
+                  val answer = run(cmd)
+                  log.append("\nSen: $cmd\nZekaBot: $answer\n")
+                  if (ready) tts?.speak(answer, TextToSpeech.QUEUE_FLUSH, null, "zeka")
+              }
+
+              private fun listen() {
+                  tts?.stop()
+                  val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                          RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "tr-TR")
+                  try {
+                      startActivityForResult(intent, 1)
+                  } catch (e: Exception) {
+                      log.append("\nZekaBot: Ses tanıma bulunamadı.\n")
+                  }
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(request: Int, result: Int, data: Intent?) {
+                  super.onActivityResult(request, result, data)
+                  if (request != 1 || result != RESULT_OK) return
+                  val said = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                      ?.firstOrNull()?.trim()
+                  if (!said.isNullOrEmpty()) handle(said)
+              }
+
+              override fun onDestroy() {
+                  tts?.shutdown()
+                  super.onDestroy()
               }
 
               private fun run(cmd: String): String {
